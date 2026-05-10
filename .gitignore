@@ -1,0 +1,34 @@
+# Build output
+build/
+*.apk
+*.aab
+_site/
+
+# Android gradle build template (extracted in CI from godot-ci image's
+# android_source.zip; see .github/workflows/android.yml)
+android/
+
+# Godot editor cache
+.godot/
+.import/
+*.translation
+
+# Local secrets / keystores
+*.keystore
+*.jks
+
+# Editor / OS
+.DS_Store
+Thumbs.db
+*.swp
+.vscode/
+.idea/
+
+# Smoke test artifacts
+smoke.err
+smoke.out
+smoke.import.err
+
+# GdUnit4 test reports
+reports/
+test_reports/

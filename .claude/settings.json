@@ -1,0 +1,40 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(godot:*)",
+      "Bash(sdkmanager:*)",
+      "Bash(adb:*)",
+      "Bash(aapt:*)",
+      "Bash(aapt2:*)",
+      "Bash(apksigner:*)",
+      "Bash(zipalign:*)",
+      "Bash(gradle:*)",
+      "Bash(./gradlew:*)",
+      "Bash(unzip:*)",
+      "Bash(wget:*)",
+      "Bash(rg:*)",
+      "Bash(find:*)",
+      "Bash(ls:*)",
+      "Bash(cat:*)",
+      "Bash(file:*)",
+      "Bash(stat:*)",
+      "Bash(mkdir:*)",
+      "Bash(cp:*)",
+      "Bash(mv:*)",
+      "Bash(chmod:*)",
+      "Bash(bash scripts/smoke_test.sh)",
+      "Bash(bash scripts/setup_env.sh)",
+      "Bash(git status:*)",
+      "Bash(git diff:*)",
+      "Bash(git log:*)",
+      "Bash(git show:*)",
+      "Bash(git add:*)",
+      "Bash(git commit:*)",
+      "Bash(git push:*)",
+      "Bash(git fetch:*)",
+      "Bash(git pull:*)",
+      "Bash(git branch:*)",
+      "Bash(git checkout:*)"
+    ]
+  }
+}
