@@ -1,0 +1,277 @@
+# Builds an Android debug APK, runs the startup gate, and (on main)
+# updates a GitHub Release tagged `latest` so the Pixel 8 can sideload
+# straight from the Releases page.
+#
+# Pattern adopted from abarichello/godot-ci's reference workflow
+# (mirrored in /opt/refs/godot-ci/ — see references/INDEX.md).
+name: android
+
+on:
+  push:
+    # Trigger on main and on any active dev branch under claude/**.
+    # Until main exists, the dev branch IS the iteration branch.
+    branches:
+      - main
+      - "claude/**"
+    # Also trigger on semver-style tags so we can publish frozen
+    # versioned releases alongside the rolling `latest`.
+    tags:
+      - "v*"
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Frozen release tag to publish (e.g. v0.2.0). Leave blank for a normal `latest` rebuild."
+        required: false
+        default: ""
+
+permissions:
+  contents: write   # needed for softprops/action-gh-release
+
+env:
+  GODOT_VERSION: "4.6.2"
+  EXPORT_PRESET: "Android"
+  EXPORT_PATH: "build/game.apk"
+  # Godot 4.6's _check_apksigner() runs `apksigner --version` and only
+  # captures exit code, not stderr. If apksigner can't find Java it
+  # exits non-zero and Godot reports an empty configuration error.
+  # The image ships OpenJDK 17 but doesn't export JAVA_HOME.
+  JAVA_HOME: "/usr/lib/jvm/java-17-openjdk-amd64"
+
+jobs:
+  build:
+    name: Build + smoke test
+    runs-on: ubuntu-24.04
+    container:
+      image: barichello/godot-ci:4.6.2
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Wire up Godot config from image
+        run: |
+          # 1. Move pre-installed export templates into $HOME where godot looks.
+          mkdir -v -p ~/.local/share/godot/export_templates
+          if [ -d /root/.local/share/godot/export_templates/${GODOT_VERSION}.stable ]; then
+            cp -r /root/.local/share/godot/export_templates/${GODOT_VERSION}.stable \
+              ~/.local/share/godot/export_templates/${GODOT_VERSION}.stable
+          fi
+
+          # 2. Write a clean editor_settings-4.tres pointing at the image's
+          #    bundled SDK + debug keystore. We do NOT copy the image's
+          #    /root/.config/godot — godot-ci builds it via shell `echo >>`
+          #    which (a) lacks the [gd_resource] header and (b) is named
+          #    editor_settings-4.6.tres while Godot 4 reads -4.tres. Cleaner
+          #    to write it ourselves.
+          mkdir -p ~/.config/godot
+          cat > ~/.config/godot/editor_settings-4.tres <<'EOF'
+          [gd_resource type="EditorSettings" format=3]
+
+          [resource]
+          export/android/android_sdk_path = "/usr/lib/android-sdk"
+          export/android/java_sdk_path = "/usr/lib/jvm/java-17-openjdk-amd64"
+          export/android/debug_keystore = "/root/debug.keystore"
+          export/android/debug_keystore_user = "androiddebugkey"
+          export/android/debug_keystore_pass = "android"
+          export/android/force_system_user = false
+          export/android/shutdown_adb_on_exit = true
+          EOF
+          godot --version
+
+      - name: Debug Android export environment
+        run: |
+          echo "=== env ==="
+          echo "HOME=$HOME  USER=$(id -un)  PWD=$PWD"
+          echo "JAVA_HOME=${JAVA_HOME:-<unset>}"
+          echo "ANDROID_HOME=${ANDROID_HOME:-<unset>}"
+          echo "ANDROID_SDK_ROOT=${ANDROID_SDK_ROOT:-<unset>}"
+          echo
+          echo "=== godot ==="
+          which godot && godot --version
+          echo
+          echo "=== editor_settings-4.tres ==="
+          ls -la ~/.config/godot/ || true
+          echo "--- contents ---"
+          cat ~/.config/godot/editor_settings-4.tres || true
+          echo
+          echo "=== export templates ==="
+          ls -la ~/.local/share/godot/export_templates/ || true
+          ls -la ~/.local/share/godot/export_templates/${GODOT_VERSION}.stable/ || true
+          echo
+          echo "=== keystore ==="
+          ls -la /root/debug.keystore || true
+          keytool -list -v -keystore /root/debug.keystore \
+            -storepass android -keypass android 2>&1 | head -20 || true
+          echo
+          echo "=== android sdk ==="
+          ls -la /usr/lib/android-sdk/ 2>&1 | head -20 || true
+          echo "--- build-tools ---"
+          ls -la /usr/lib/android-sdk/build-tools/ 2>&1 || true
+          echo "--- platforms ---"
+          ls -la /usr/lib/android-sdk/platforms/ 2>&1 || true
+          echo "--- cmdline-tools / sdkmanager ---"
+          ls -la /usr/lib/android-sdk/cmdline-tools/ 2>&1 || true
+          which sdkmanager 2>&1 || echo "sdkmanager not on PATH"
+          echo
+          echo "=== java toolchain ==="
+          which java keytool apksigner aapt 2>&1 || true
+          java -version 2>&1 || true
+          echo
+          echo "=== build-tools 33.0.2 contents ==="
+          ls -la /usr/lib/android-sdk/build-tools/33.0.2/ 2>&1 | head -30 || true
+          echo "--- apksigner --version ---"
+          /usr/lib/android-sdk/build-tools/33.0.2/apksigner --version 2>&1 || \
+            echo "apksigner failed with exit $?"
+          echo "--- aapt version ---"
+          /usr/lib/android-sdk/build-tools/33.0.2/aapt version 2>&1 || \
+            echo "aapt failed with exit $?"
+
+      - name: Install Android platform 34 + build-tools 34
+        # Godot 4.6 defaults its Android target SDK to 34. The
+        # godot-ci:4.6.2 image only ships android-33 + build-tools 33.0.2
+        # ("Could not find version of build tools that matches Target SDK,
+        # using 33.0.2"). Validation has a silent path that checks for the
+        # target SDK's platform directory; install 34 to satisfy it.
+        run: |
+          SDKMANAGER=/usr/lib/android-sdk/cmdline-tools/cmdline-tools/bin/sdkmanager
+          yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+          "$SDKMANAGER" "platforms;android-34" "build-tools;34.0.0"
+          echo "After install:"
+          ls -la /usr/lib/android-sdk/build-tools/ /usr/lib/android-sdk/platforms/
+
+      - name: Install Android gradle build template
+        # Replicates what the editor's "Install Android Build Template"
+        # menu action does. Pattern from dulvui/godot-android-export
+        # (see references/INDEX.md). The .build_version marker goes at
+        # android/.build_version (NOT inside build/) and android/build/
+        # needs a .gdignore so Godot doesn't import the template's
+        # nested project.godot files at src/instrumented/assets/.
+        run: |
+          mkdir -p android/plugins
+          mkdir -p android/build
+          unzip -q -o \
+            ~/.local/share/godot/export_templates/${GODOT_VERSION}.stable/android_source.zip \
+            -d android/build/
+          touch android/build/.gdignore
+          echo "${GODOT_VERSION}.stable" > android/.build_version
+          echo "android/.build_version contents:"
+          cat android/.build_version
+          ls -la android/
+
+      - name: Pre-import project in editor mode
+        # Populates the .godot/ class/script cache before export so
+        # has_valid_export_configuration sees a fully-initialized project.
+        # `timeout 30` because `-e` doesn't exit on its own in headless.
+        continue-on-error: true
+        run: |
+          timeout 30 godot --headless --path . -e || true
+
+      - name: Export Android debug APK
+        # Don't trust the exit code -- Godot 4.6 is known to crash on
+        # clean shutdown after a successful export (#118354, #83449).
+        # Same reason scripts/smoke_test.sh scrapes stderr instead of
+        # checking exit code. Assert by APK presence + grep for the
+        # real "Cannot export" / "export for preset ... failed" markers.
+        shell: bash
+        run: |
+          mkdir -p build
+          godot --headless --verbose --export-debug "${EXPORT_PRESET}" "${EXPORT_PATH}" \
+            > export.log 2>&1 || true
+          tail -50 export.log
+          if grep -qE 'ERROR: (Cannot export|Project export for preset ".+" failed)' export.log; then
+            echo "Real export ERROR found in log -- failing."
+            exit 1
+          fi
+          test -s "${EXPORT_PATH}" || { echo "APK missing or empty at ${EXPORT_PATH}"; exit 1; }
+          ls -la "${EXPORT_PATH}"
+
+      - name: Locate aapt
+        id: aapt
+        run: |
+          AAPT="$(find "${ANDROID_HOME:-/usr/lib/android-sdk}/build-tools" \
+            -maxdepth 2 -name aapt 2>/dev/null | sort | tail -1)"
+          if [ -z "${AAPT}" ]; then
+            echo "aapt not found under $ANDROID_HOME — APK gate cannot run"
+            exit 1
+          fi
+          echo "aapt=${AAPT}" >> "$GITHUB_OUTPUT"
+          echo "Using aapt: ${AAPT}"
+
+      - name: Startup gate (smoke test)
+        # Don't override PATH here: `${{ env.PATH }}` interpolates as
+        # the empty string at workflow scope, which clobbers the
+        # inherited container PATH and makes even `sh` unfindable.
+        # The symlink below is enough to expose aapt.
+        run: |
+          ln -sf "${{ steps.aapt.outputs.aapt }}" /usr/local/bin/aapt
+          bash scripts/smoke_test.sh
+
+      - name: GdUnit4 unit tests
+        run: |
+          # --ignoreHeadlessMode is required by gdunit4 v6.x — it warns
+          # that input events don't fire under --headless. Our tests are
+          # logic-only (no scene tree input), so this is fine.
+          godot --headless --path . \
+            -s res://addons/gdUnit4/bin/GdUnitCmdTool.gd \
+            -a res://tests --ignoreHeadlessMode
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: game-apk
+          path: ${{ env.EXPORT_PATH }}
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Show smoke logs on failure
+        if: failure()
+        run: |
+          echo "--- smoke.err ---"; cat smoke.err 2>/dev/null || true
+          echo "--- smoke.out ---"; cat smoke.out 2>/dev/null || true
+
+  release:
+    name: Publish Release
+    needs: build
+    # Publish on main pushes (the long-term default), on the active
+    # claude/** dev branch pushes (so we can sideload before merging to
+    # main), on semver tags (frozen versioned releases), and on
+    # workflow_dispatch when an explicit release_tag is supplied (the
+    # phone-friendly path for cutting a frozen release without pushing
+    # a tag from a workstation). Skip for PRs to avoid duplicate
+    # publishes.
+    if: |
+      (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/claude/') || startsWith(github.ref, 'refs/tags/v')))
+      || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download APK artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: game-apk
+          path: artifact/
+
+      - name: Publish Release
+        uses: softprops/action-gh-release@v2
+        with:
+          # Frozen release tag, in priority order:
+          #   1. workflow_dispatch input (phone-friendly path)
+          #   2. push to refs/tags/v* (the canonical path)
+          #   3. otherwise update the rolling `latest`
+          tag_name: ${{ inputs.release_tag != '' && inputs.release_tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name || 'latest') }}
+          name: ${{ inputs.release_tag != '' && format('Release {0}', inputs.release_tag) || (startsWith(github.ref, 'refs/tags/') && format('Release {0}', github.ref_name) || 'Latest debug build') }}
+          body: |
+            ${{ inputs.release_tag != '' && format('Frozen debug build for {0} ({1}).', inputs.release_tag, github.sha) || (startsWith(github.ref, 'refs/tags/') && format('Frozen debug build for {0} ({1}).', github.ref_name, github.sha) || format('Auto-built debug APK from `main` ({0}).', github.sha)) }}
+
+            On Pixel 8: tap `game.apk` below, accept Chrome's "install
+            unknown apps" prompt the first time, then **Install**.
+          target_commitish: ${{ github.sha }}
+          files: artifact/game.apk
+          # Frozen releases are stable; rolling branch releases stay as prerelease.
+          prerelease: ${{ inputs.release_tag == '' && !startsWith(github.ref, 'refs/tags/') }}
+          # Only mark as `latest` for frozen releases.
+          make_latest: ${{ (inputs.release_tag != '' || startsWith(github.ref, 'refs/tags/')) && 'true' || 'false' }}
+          fail_on_unmatched_files: true
